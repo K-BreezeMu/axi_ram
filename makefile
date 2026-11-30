@@ -17,7 +17,10 @@ VCS_OPTS = -full64 -sverilog -debug_access+all -kdb -ntb_opts uvm-1.2 -lca -Mupd
 
 TEST ?= incr_sequence_test
 
-ALL_TESTS = base_sequence_test fix_sequence_test incr_sequence_test random_test
+ALL_TESTS = base_sequence_test fix_sequence_test incr_sequence_test random_test boundary_test
+
+run_err: compile
+	./$(OUTPUT) +UVM_TESTNAME=err_test +ntb_random_seed_automatic -l sim_err_test.log
 
 DUMP ?= 0
 ifeq ($(DUMP), 1)

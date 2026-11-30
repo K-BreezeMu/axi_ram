@@ -1,188 +1,222 @@
 class axi_subscriber extends uvm_subscriber #(axi_transaction);
-	`uvm_component_utils(axi_subscriber)
-	axi_transaction tr;
-	
-	covergroup cg_aw;
-		option.per_instance = 1;
+  `uvm_component_utils(axi_subscriber)
 
-		cp_awsize: coverpoint tr.awsize {
-			bins size_1B = {3'b000};
-			bins size_2B = {3'b001};
-			bins size_3B = {3'b010};
-			}
+  bit cov_enable = 1'b1;
 
-		cp_awlen: coverpoint tr.awlen {
-			bins len_1 = {8'd0};
-			bins len_2 = {8'd1};
-			bins len_8 = {8'd7};
-			bins len_16 = {8'd15};
-			bins len_256 = {8'd255};
-			bins others = default;
-			}
+  // 统计计数
+  int unsigned n_wr_tr, n_rd_tr, n_wr_beat, n_rd_beat;
 
-		cp_awburst: coverpoint tr.awburst {
-			bins fixed = {2'b00};
-			bins incr = {2'b01};
-			}
+  // 用于追踪读写切换与“写后读（RAW）”状态
+  bit        has_prev_tr;
+  bit        prev_is_wr;
+  bit        has_wr_addr;
+  bit [15:0] last_wr_addr;
 
-				
-		cp_op: coverpoint tr.id {
-			bins zero = {8'h00};
-			bins low = {[8'h01 : 8'h0F]};
-			bins mid = {[8'h10 : 8'hEF]};
-			bins high = {[8'hF0 : 8'hFE]};
-			bins all = {8'hFF};
-			}
+  // ---------------------------------------------------------------- helpers
+  // 节拍位置编码：0=单拍, 1=首拍, 2=中间拍, 3=尾拍
+  static function int beat_pos(int idx, bit [7:0] len);
+    if (len == 8'd0)       return 0;
+    if (idx == 0)          return 1;
+    if (idx == int'(len))  return 3;
+    return 2;
+  endfunction
 
-		cp_awaddr: coverpoint tr.awaddr {
-			bins zero = {16'h0000};
-            		bins low = {[16'h0001 : 16'h3FFF]};
-            		bins mid = {[16'h4000 : 16'hBFFF]};
-            		bins high = {[16'hC000 : 16'hFFFC]};	
-			}
+  // ---------------------------------------------------------------- cg_trans (VP-01, VP-02, VP-04)
+  covergroup cg_trans with function sample(bit is_wr, bit [15:0] addr,
+                                         bit [7:0] len, bit [2:0] size,
+                                         bit [1:0] burst);
+    option.per_instance = 1;
+    option.name         = "cg_trans";
 
-		endgroup
-	
+    cp_dir: coverpoint is_wr {
+      bins wr = {1'b1};
+      bins rd = {1'b0};
+    }
 
-	covergroup cg_ar;
-		option.per_instance = 1;
+    cp_addr: coverpoint addr {
+      bins zero = {16'h0000};
+      bins low  = {[16'h0001 : 16'h3FFF]};
+      bins mid  = {[16'h4000 : 16'hBFFE]};
+      bins high = {16'hFFFF};
+      option.auto_bin_max = 0;
+    }
 
-		cp_arid: coverpoint tr.arid {
-			bins zero = {8'h00};
-			bins low = {[8'h01 : 8'h2F]};
-			bins mid = {[8'h30 : 8'h5F]};
-			bins mid_1 = {[8'h60 : 8'h9F]};
-			bins mid_2 = {[8'hA0 : 8'hCF]};
-			bins high = {[8'hD0 : 8'hFE]};
-			bins full = {8'hFF};
-			}	
-		
-		cp_araddr: coverpoint tr.araddr {
-			bins zero = {16'h0000};
-            		bins low = {[16'h0001 : 16'h3FFF]};
-            		bins mid = {[16'h4000 : 16'hBFFF]};
-            		bins high = {[16'hC000 : 16'hFFFC]};	
-			}
+    cp_align: coverpoint addr[1:0] {
+      bins off_0 = {2'd0};
+      bins off_1 = {2'd1};
+      bins off_2 = {2'd2};
+      bins off_3 = {2'd3};
+    }
 
-		cp_arsize: coverpoint tr.arsize {
-			bins size_1B = {3'b000};
-			bins size_2B = {3'b001};
-			bins size_3B = {3'b010};
-			}
+    cp_len: coverpoint len {
+      bins single = {8'd0};
+      bins short_b = {[8'd1  : 8'd3]};
+      bins mid_b   = {[8'd4  : 8'd15]};
+      bins long_b  = {[8'd16 : 8'd255]};
+    }
 
-		cp_arlen: coverpoint tr.arlen {
-			bins len_1 = {8'd0};
-			bins len_2 = {8'd1};
-			bins len_8 = {8'd7};
-			bins len_16 = {8'd15};
-			bins len_256 = {8'd255};
-			}
+    // 32-bit 总线（STRB_WIDTH=4）下，size 0/1/2 为常规位宽；若发 >2 则观察 DUT 钳位行为
+    cp_size: coverpoint size {
+      bins b1    = {3'd0};
+      bins b2    = {3'd1};
+      bins b4    = {3'd2};
+      bins clamp = {[3'd3 : 3'd7]};
+    }
 
-		cp_arburst: coverpoint tr.arburst {
-			bins fixed = {2'b00};
-			bins incr = {2'b01};
-			}
+    cp_burst: coverpoint burst {
+      bins fixed = {2'b00};
+      bins incr  = {2'b01};
+  
+    }
 
-		endgroup
+    // 控制交叉规模，只盯最核心的“方向 × 突发长度”
+    cx_dir_len: cross cp_dir, cp_len;
+  endgroup
 
-	covergroup wr_data_cg with function sample(bit [31:0] wdata);
-        	option.per_instance = 1;
-        
-        	cp_wdata : coverpoint wdata {
-            	bins zero   = {32'h0000_0000};
-            	bins full   = {32'hFFFF_FFFF};
-            	bins mode_aa= {32'hAAAA_AAAA};
-            	bins mode_55= {32'h5555_5555};
-            
-            	bins low    = {[32'h0000_0001 : 32'h1FFF_FFFF]};
-            	bins mid_1  = {[32'h2000_0000 : 32'h3FFF_FFFF]};
-            	bins mid_2  = {[32'h4000_0000 : 32'h5FFF_FFFF]};
-            	bins mid_3  = {[32'h6000_0000 : 32'h7FFF_FFFF]};
-            	bins mid_4  = {[32'h8000_0000 : 32'h9FFF_FFFF]};
-            	bins mid_5  = {[32'hA000_0000 : 32'hBFFF_FFFF]};
-            	bins mid_6  = {[32'hC000_0000 : 32'hDFFF_FFFF]};
-            	bins high   = {[32'hE000_0000 : 32'hFFFF_FFFE]};
-        	}
-    	endgroup
+  // ---------------------------------------------------------------- cg_wdata (VP-03)
+  covergroup cg_wdata with function sample(bit [3:0] strb, bit [31:0] data, int pos);
+    option.per_instance = 1;
+    option.name         = "cg_wdata";
 
-     	covergroup rd_data_cg with function sample(bit [31:0] rdata);
-        	option.per_instance = 1;
-        
-        	cp_rdata : coverpoint rdata {
-           	bins zero   = {32'h0000_0000};
-            	bins full   = {32'hFFFF_FFFF};
-            	bins mode_aa= {32'hAAAA_AAAA};
-            	bins mode_55= {32'h5555_5555};
-            
-            	bins low    = {[32'h0000_0001 : 32'h1FFF_FFFF]};
-            	bins mid_1  = {[32'h2000_0000 : 32'h3FFF_FFFF]};
-            	bins mid_2  = {[32'h4000_0000 : 32'h5FFF_FFFF]};
-            	bins mid_3  = {[32'h6000_0000 : 32'h7FFF_FFFF]};
-            	bins mid_4  = {[32'h8000_0000 : 32'h9FFF_FFFF]};
-           	bins mid_5  = {[32'hA000_0000 : 32'hBFFF_FFFF]};
-            	bins mid_6  = {[32'hC000_0000 : 32'hDFFF_FFFF]};
-            	bins high   = {[32'hE000_0000 : 32'hFFFF_FFFE]};
-        	}
-    	endgroup
+    cp_strb: coverpoint strb {
+      bins none  = {4'b0000};
+      bins all_b = {4'b1111};
+      bins b0    = {4'b0001};
+      bins b1    = {4'b0010};
+      bins b2    = {4'b0100};
+      bins b3    = {4'b1000};
+      bins other = default;
+    }
 
-	 covergroup cg_wstrb with function sample(bit [3:0] wstrb_val);
-        	option.per_instance = 1;
+    cp_pos: coverpoint pos {
+      bins single = {0};
+      bins first  = {1};
+      bins mid    = {2};
+      bins last   = {3};
+    }
 
-        	cp_wstrb: coverpoint wstrb_val {
-            	bins all_zero = {4'b0000};
-            	bins byte_0 = {4'b0001};
-            	bins byte_1 = {4'b0010};
-            	bins byte_2 = {4'b0100};
-            	bins byte_3 = {4'b1000};
-            	bins half_low = {4'b0011};
-            	bins half_high = {4'b1100};
-            	bins all_ones = {4'b1111};
-            	bins others = default;
-       	 	}
-    	endgroup
+    cp_data: coverpoint data {
+      bins zero = {32'h0000_0000};
+      bins ones = {32'hFFFF_FFFF};
+      bins alt0 = {32'h5555_5555};
+      bins alt1 = {32'hAAAA_AAAA};
+      bins rand_val = default;
+    }
+  endgroup
 
-	function new(string name = "axi_subscriber",uvm_component parent);
-		super.new(name,parent);
-		cg_aw = new();
-		cg_ar = new();
-		wr_data_cg =new();
-		rd_data_cg =new();
-		cg_wstrb = new();
-	endfunction
+  // ---------------------------------------------------------------- cg_resp (VP-06)
+  covergroup cg_resp with function sample(bit [1:0] bresp, bit [1:0] rresp, bit is_wr);
+    option.per_instance = 1;
+    option.name         = "cg_resp";
 
-	virtual function void write(axi_transaction t);
-		if (t == null) return;
-		this.tr = t;
+    cp_bresp: coverpoint bresp iff (is_wr) {
+      bins okay = {2'b00};
+    }
 
-		if(t.is_write == 1'b1) begin
-			cg_aw.sample();
+    cp_rresp: coverpoint rresp iff (!is_wr) {
+      bins okay = {2'b00};
+    }
+  endgroup
 
-			if(t.wstrb.size() >0) cg_wstrb.sample(tr.wstrb[0]);
-			if(t.wdata.size() >0) wr_data_cg.sample(tr.wdata[0]);
-		end else begin
-			cg_ar.sample();
+  // ---------------------------------------------------------------- cg_seq (VP-05)
+  covergroup cg_seq with function sample(bit cur_wr, bit prev_wr, bit has_prev, bit raw_hit);
+    option.per_instance = 1;
+    option.name         = "cg_seq";
 
-			if(t.rdata.size() >0) rd_data_cg.sample(tr.rdata[0]);
-		end
-	endfunction
+    cp_cur: coverpoint cur_wr iff (has_prev) {
+      bins wr = {1'b1};
+      bins rd = {1'b0};
+    }
 
-	function void report_phase(uvm_phase phase);
-		super.report_phase(phase);
+    cp_prev: coverpoint prev_wr iff (has_prev) {
+      bins wr = {1'b1};
+      bins rd = {1'b0};
+    }
 
-		`uvm_info("COV","----------------Report--------------",UVM_MEDIUM)
-		`uvm_info("COV",$sformatf("cg_aw       :      %5.2f%%",cg_aw.get_coverage()),UVM_MEDIUM)
-		`uvm_info("COV",$sformatf("cg_ar       :      %5.2f%%",cg_ar.get_coverage()),UVM_MEDIUM)
-		`uvm_info("COV",$sformatf("wr_data_cg  :      %5.2f%%",wr_data_cg.get_coverage()),UVM_MEDIUM)
-		`uvm_info("COV",$sformatf("rd_data_cg  :      %5.2f%%",rd_data_cg.get_coverage()),UVM_MEDIUM)
-		`uvm_info("COV",$sformatf("cg_wstrb    :      %5.2f%%",cg_wstrb.get_coverage()),UVM_MEDIUM)
-		`uvm_info("COV","------------------------------------",UVM_MEDIUM)
-	endfunction
+    cx_dir_switch: cross cp_prev, cp_cur;
 
+    cp_raw: coverpoint raw_hit {
+      bins hit  = {1'b1};
+      bins miss = {1'b0};
+    }
+  endgroup
+
+  // ---------------------------------------------------------------- ctor & build
+  function new(string name = "axi_subscriber", uvm_component parent = null);
+    super.new(name, parent);
+    cg_trans = new();
+    cg_wdata = new();
+    cg_resp  = new();
+    cg_seq   = new();
+  endfunction
+
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    if (!uvm_config_db#(bit)::get(this, "", "cov_enable", cov_enable)) begin
+      cov_enable = 1'b1;
+    end
+  endfunction
+
+  // ---------------------------------------------------------------- write
+  virtual function void write(axi_transaction t);
+    bit        raw_hit;
+    bit [15:0] cur_addr;
+    bit [3:0]  cur_strb;
+    bit [31:0] cur_data;
+
+    if (t == null || !cov_enable) return;
+
+    if (t.is_write) begin
+      cur_addr = t.awaddr;
+      n_wr_tr++;
+      n_wr_beat += t.wdata.size();
+
+      cg_trans.sample(1'b1, t.awaddr, t.awlen, t.awsize, t.awburst);
+
+      foreach (t.wdata[i]) begin
+        cur_data = t.wdata[i];
+        cur_strb = (i < t.wstrb.size()) ? t.wstrb[i] : 4'h0;
+        cg_wdata.sample(cur_strb, cur_data, beat_pos(i, t.awlen));
+      end
+
+      cg_resp.sample(t.bresp, 2'b00, 1'b1);
+
+      // 记录最近一次写入的字地址（32-bit 对齐字地址），用于后续检测 RAW
+      last_wr_addr = {t.awaddr[15:2], 2'b00};
+      has_wr_addr  = 1'b1;
+      raw_hit      = 1'b0;
+    end
+    else begin
+      cur_addr = t.araddr;
+      n_rd_tr++;
+      n_rd_beat += t.rdata.size();
+
+      cg_trans.sample(1'b0, t.araddr, t.arlen, t.arsize, t.arburst);
+      cg_resp.sample(2'b00, t.rresp, 1'b0);
+
+      // 读事务：若此前有过写操作且命中同一 32-bit 字地址，计为一次 RAW 场景
+      raw_hit = has_wr_addr && ({t.araddr[15:2], 2'b00} == last_wr_addr);
+    end
+
+    cg_seq.sample(t.is_write, prev_is_wr, has_prev_tr, raw_hit);
+
+    has_prev_tr = 1'b1;
+    prev_is_wr  = t.is_write;
+  endfunction
+
+  // ---------------------------------------------------------------- report
+  virtual function void report_phase(uvm_phase phase);
+    super.report_phase(phase);
+    `uvm_info("COV", "================ AXI RAM Coverage ================", UVM_LOW)
+    `uvm_info("COV", $sformatf("Transactions: wr=%0d rd=%0d | Beats: wr=%0d rd=%0d",
+              n_wr_tr, n_rd_tr, n_wr_beat, n_rd_beat), UVM_LOW)
+    `uvm_info("COV", $sformatf("cg_trans : %6.2f%%", cg_trans.get_inst_coverage()), UVM_LOW)
+    `uvm_info("COV", $sformatf("cg_wdata : %6.2f%%", cg_wdata.get_inst_coverage()), UVM_LOW)
+    `uvm_info("COV", $sformatf("cg_resp  : %6.2f%%", cg_resp.get_inst_coverage()),  UVM_LOW)
+    `uvm_info("COV", $sformatf("cg_seq   : %6.2f%%", cg_seq.get_inst_coverage()),   UVM_LOW)
+    `uvm_info("COV", "==================================================", UVM_LOW)
+  endfunction
 endclass
-
-
-
-
 
 
 
