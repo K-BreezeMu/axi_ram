@@ -265,30 +265,6 @@ axi_ram/
 
 ---
 
-## 快速开始
-
-### 依赖
-
-- Synopsys VCS（UVM 1.2）
-- Verdi（可选，查看波形）
-- Linux / WSL 环境（Makefile 使用 shell 语法）
-
-### 编译与运行
-
-```bash
-# 编译
-make compile
-
-# 跑单个测试
-make run TEST=fix_sequence_test
-make run TEST=incr_sequence_test
-make run TEST=random_test
-
-# 跑全部测试
-make run_all
-
-# 清理
-make clean
 
 重新写了一次覆盖率以及激励，感觉之前的过于浅表了，就单纯的每个数据踩了一遍，很没有意义
 # `axi_ram` 验证计划与覆盖率/激励设计思路
