@@ -265,28 +265,76 @@ axi_ram/
 
 ---
 
-## 快速开始
 
-### 依赖
+重新写了一次覆盖率以及激励，感觉之前的过于浅表了，就单纯的每个数据踩了一遍，很没有意义
+# `axi_ram` 验证计划与覆盖率/激励设计思路
 
-- Synopsys VCS（UVM 1.2）
-- Verdi（可选，查看波形）
-- Linux / WSL 环境（Makefile 使用 shell 语法）
+## 1. 核心验证理念：从 Spec 到激励与覆盖率的闭环
 
-### 编译与运行
+在验证平台搭建完成后，编写覆盖率与 Sequence 的核心目标不是盲目穷举所有数值，而是建立“规格行为（Spec） $\rightarrow$ 验证计划（vPlan） $\rightarrow$ 激励生成（Sequence） $\rightarrow$ 覆盖率收敛（Coverage）”的工程闭环：
 
-```bash
-# 编译
-make compile
+1. **紧贴 DUT 真实规格**：根据 `axi_ram` 的实际硬件行为（32-bit 数据宽度、16-bit 地址空间按字寻址、支持 `FIXED`/`INCR` 突发、支持 `wstrb` 字节使能、响应恒为 `OKAY`）裁剪覆盖点，避免对硬件不支持的特性设置无效或必达的覆盖目标。
+2. **分工明确**：
+   * **数据正确性**交给 **Scoreboard**（通过影子内存按字节比对写入与读出的数据）。
+   * **时序与握手机制**交给 **SVA（断言）**。
+   * **场景完备度**交给 **Functional Coverage（功能覆盖率）**，重点采控制字段、边界条件、字节选通模式以及读写序列交互。
 
-# 跑单个测试
-make run TEST=fix_sequence_test
-make run TEST=incr_sequence_test
-make run TEST=random_test
+---
 
-# 跑全部测试
-make run_all
+## 2. 功能覆盖率（`axi_subscriber`）设计思路
 
-# 清理
-make clean
+基于 `uvm_subscriber #(axi_transaction)` 在事务级进行被动采样（由 Monitor 抓取有效事务后触发 `write()`），按正交维度拆分为 4 个核心 `covergroup`：
+
+### 2.1 事务控制与地址空间（`cg_trans`）
+* **读写方向（`cp_dir`）**：覆盖读（`RD`）与写（`WR`）基本通路。
+* **地址区间与边界（`cp_addr`）**：按地址空间分层采样，重点关注基地址 `16'h0000`、低/中/高地址区间以及最高有效地址边界 `16'hFFFF`，防止地址译码高位截断或末尾地址溢出。
+* **字内字节偏移（`cp_align`）**：采样 `addr[1:0]` 的 `0/1/2/3`，验证不同起始字节通道的对齐与偏移处理。
+* **突发属性（`cp_len`、`cp_size`、`cp_burst`）**：
+  * `cp_len`：划分单拍（`0`）、短突发（`1~3`）、中突发（`4~15`）与长突发（`16~255`），验证内部计数器和 `WLAST`/`RLAST` 边界。
+  * `cp_size`：覆盖 1 字节（`0`）、2 字节（`1`）、4 字节（`2`）传输，并观察超宽输入时的钳位（clamp）行为。
+  * `cp_burst`：覆盖 `FIXED`（地址固定）与 `INCR`（地址递增）。
+* **核心交叉（`cx_dir_len`）**：只对最关键的“读写方向 $\times$ 突发长度”做交叉，避免多字段全交叉导致的组合爆炸（State Space Explosion）。
+
+### 2.2 写数据与字节选通（`cg_wdata`）
+* **字节掩码模式（`cp_strb`）**：针对 4-bit `wstrb`，重点覆盖全零（`4'b0000`，空写不改写内存）、全一（`4'b1111`，全字写）、四个单字节通道（`0001`/`0010`/`0100`/`1000`）以及常见多字节组合，确保局部写时未使能字节保持原值。
+* **突发节拍位置（`cp_pos`）**：区分单拍（`single`）、首拍（`first`）、中间拍（`mid`）和尾拍（`last`），检查突发边界控制。
+* **数据翻转特征（`cp_data`）**：覆盖全 `0`（`32'h0000_0000`）、全 `1`（`32'hFFFF_FFFF`）以及交替翻转模式（`32'h5555_5555`、`32'hAAAA_AAAA`）。
+
+### 2.3 通道响应（`cg_resp`）
+* 针对当前 `axi_ram` 设计特性，分别在写事务（`iff (is_wr)`）与读事务（`iff (!is_wr)`）条件下采样 `bresp` 和 `rresp` 是否正常返回 `OKAY`（`2'b00`）。
+
+### 2.4 序列交互与 RAW 场景（`cg_seq`）
+* **相邻事务方向切换（`cx_dir_switch`）**：采样前后两笔事务的读写组合（`WR->WR`、`WR->RD`、`RD->WR`、`RD->RD`），验证读写状态机切换与总线仲裁。
+* **先写后读命中（`cp_raw`）**：单独追踪最近一次写入的 32-bit 对齐字地址，当后续读事务命中该字地址时记录 `raw_hit = 1`，专门验证“刚写入的数据能否被后续读操作准确读出”。
+
+---
+
+## 3. Sequence 与 Test 分层设计思路
+
+为了兼顾**定向边界打击**、**随机组合收敛**以及**异常鲁棒性测试**，采用“基础原语 $\rightarrow$ 场景 Sequence $\rightarrow$ Test 调度”的三层结构：
+
+### 3.1 基础原语层（`base_sequence`）
+* **基础事务发送任务**：封装 `write()`、`read()` 与 `reset()` 任务，统一完成 `axi_transaction` 的创建、`start_item` 与 `finish_item` 握手。
+* **通用辅助计算与构造工具**：
+  * `calc_wstrb()`：根据起始地址字节偏移（`addr % 4`）与传输位宽（`1 << size`）计算合法的字节使能窗口。
+  * `calc_addr()`：区分 `FIXED`（`2'b00`，地址保持不变）与递增模式，计算突发传输每一拍的对应地址。
+  * `mk_burst()` 与 `send_write()`：支持按拍生成不同 `strb_policy`（`0` 全窗口有效、`1` 窗口内稀疏随机、`2` 全零掩码）和不同 `data_mode`（`0` 纯随机、`1` 基于地址与拍数的特征值、`2` `0x0000_0000`/`0xFFFF_FFFF`/`0xAAAA_AAAA`/`0x5555_5555` 轮换），并直接打包发送写事务。
+
+### 3.2 场景激励层（Directed + Constrained Random）
+1. **定向边界激励（`boundary_sequence`）**：
+   * 专门打随机难以高频命中的极端角点：包括基地址 `16'h0000` 访问、多组紧贴 4KB 边界结束的传输（如 `16'h0FFC`、`16'h0FF8`、`16'h0FFE`、`16'h0FFF` 以及 `16'h0C00` 搭配 `len=255` 的 1024 字节长突发）、存储空间最高有效地址边界（`16'hFFFC` 末字与 `16'hFFFD` 末三字节）、单字节多拍步进（`16'h0000`、`len=3`、`size=0`）以及 `FIXED` 突发同地址重复读写（`16'h1000`、`burst=2'b00`）。
+   * 每笔写操作后紧跟同地址、同参数读回，直接验证数据一致性与 RAW 场景。
+2. **受约束随机激励（`random_sequence`）**：
+   * 通过 `c_cfg` 约束使用 `dist` 权重分布平衡 `r_burst`、`r_size`、短/中/长突发 `r_len`、`r_id`、`r_strb_policy`、`r_data_mode` 以及场景分流参数 `r_kind`（`0` 常规随机、`1` 贴 4K 边界、`2` 最大突发长度 `len=255`）。
+   * 约束保证按传输位宽自然对齐（`size=2` 4 字节对齐，`size=1` 2 字节对齐）、总字节数不越出 65536 字节上限、单次突发不跨越 4KB 边界，并使用 `solve ... before` 优化随机求解顺序与效率。
+   * 在 `repeat (num_loops)` 循环中，每次随机后均执行“写 + 同参数读回”，高效累积交叉覆盖与 RAW 命中。
+3. **异常/越界激励（`err_sequence`）**：
+   * 故意注入非对齐地址访问（如 `16'h1002` 4 字节突发、`16'h1001` 2 字节突发）以及超出字节窗口的 `wstrb`（如 `size=0` 却发送 `wstrb=4'b1111`），用于检验 DUT 在非规格输入下的稳定性与健壮性。
+
+### 3.3 测试调度与回归策略（`base_sequence_test` 及派生 Test）
+* **公共环境基类（`base_sequence_test`）**：在 `build_phase` 中统一创建顶层验证环境 `env`（`axi_env`）。
+* **回归测试用例划分**：
+  * `boundary_test`：启动 `boundary_sequence` 挂载到 `env.agent.sequencer`，快速完成冒烟与极端边界验证。
+  * `random_test`：启动 `random_sequence` 进行多轮受约束随机回归，填满各类控制字段与字节使能交叉覆盖空间。
+  * `err_test`：在 `build_phase` 中通过 `uvm_config_db#(bit)::set(this, "*", "cov_enable", 1'b0)` 关闭功能覆盖率采样，再启动 `err_sequence`，确保异常/越界激励不会污染常规功能覆盖率统计。
 
