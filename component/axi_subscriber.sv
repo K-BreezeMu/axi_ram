@@ -38,7 +38,7 @@ class axi_subscriber extends uvm_subscriber #(axi_transaction);
       bins low  = {[16'h0001 : 16'h3FFF]};
       bins mid  = {[16'h4000 : 16'hBFFE]};
       bins high = {16'hFFFF};
-      option.auto_bin_max = 0;
+
     }
 
     cp_align: coverpoint addr[1:0] {
